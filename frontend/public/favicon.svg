@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <rect width="48" height="48" rx="8" fill="#F5C518"/>
+  <text x="24" y="33" text-anchor="middle" font-family="Impact, sans-serif" font-size="24" font-weight="bold" fill="#000">IMDb</text>
+  <path d="M36 8l-3 6 3 6" stroke="#1a1a2e" stroke-width="2" fill="none" stroke-linecap="round"/>
+  <path d="M12 28l3 6-3 6" stroke="#1a1a2e" stroke-width="2" fill="none" stroke-linecap="round" opacity="0.5"/>
+</svg>
