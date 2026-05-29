@@ -153,3 +153,12 @@ export async function skipOnboarding() {
   if (!res.ok) throw new Error('Failed');
   return res.json();
 }
+
+export async function getTmdbId(imdbId) {
+  const res = await fetch(`${API_BASE}/tmdb-id/${imdbId}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || 'TMDB lookup failed');
+  }
+  return res.json();
+}

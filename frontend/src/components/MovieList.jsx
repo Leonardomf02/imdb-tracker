@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-function MovieList({ movies, favorites = [], watchlist = [], ratings = {}, onToggleFav, onToggleWatch, onRate, isLoggedIn }) {
+function MovieList({ movies, favorites = [], watchlist = [], ratings = {}, onToggleFav, onToggleWatch, onRate, onWatch, isLoggedIn }) {
   if (!movies || movies.length === 0) {
     return (
       <div className="loading">
@@ -22,6 +22,7 @@ function MovieList({ movies, favorites = [], watchlist = [], ratings = {}, onTog
           onToggleFav={onToggleFav}
           onToggleWatch={onToggleWatch}
           onRate={onRate}
+          onWatch={onWatch}
           isLoggedIn={isLoggedIn}
         />
       ))}
@@ -29,7 +30,7 @@ function MovieList({ movies, favorites = [], watchlist = [], ratings = {}, onTog
   );
 }
 
-function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, onToggleWatch, onRate, isLoggedIn }) {
+function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, onToggleWatch, onRate, onWatch, isLoggedIn }) {
   const [showRating, setShowRating] = useState(false);
   const change = movie.position_change;
 
@@ -42,6 +43,12 @@ function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, 
   const posterUrl = movie.poster_url
     ? movie.poster_url.replace(/\._V1_.*/, '._V1_QL75_UX400_.jpg')
     : null;
+
+  const handleWatchClick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onWatch?.(movie);
+  };
 
   return (
     <div className="movie-card">
@@ -59,6 +66,20 @@ function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, 
           </div>
         )}
         <div className="movie-card-overlay" />
+
+        {onWatch && (
+          <button
+            type="button"
+            className="movie-card-play"
+            onClick={handleWatchClick}
+            aria-label={`Watch ${movie.title}`}
+            title="Watch now"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="6 4 20 12 6 20 6 4"/>
+            </svg>
+          </button>
+        )}
 
         {/* Position change badge — only for trending data */}
         {change > 0 && (
@@ -96,6 +117,15 @@ function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, 
 
       {/* Action buttons */}
       <div className="card-actions">
+        {onWatch && (
+          <button
+            className="card-action-btn active-watch-btn"
+            onClick={() => onWatch(movie)}
+            title="Watch now"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          </button>
+        )}
         <button
           className={`card-action-btn ${isFav ? 'active-fav' : ''}`}
           onClick={() => onToggleFav?.(movie.imdb_id)}

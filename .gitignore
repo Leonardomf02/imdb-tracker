@@ -17,6 +17,9 @@ frontend/dist/
 .env
 .env.*
 
+# AI notes
+ai-notes-pending.md
+
 # IDE
 .vscode/
 .idea/

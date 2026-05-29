@@ -1,9 +1,30 @@
-import { useState } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { getRecommendations } from '../api';
 import MovieList from './MovieList';
 
-function RecommendPanel({ contentType, isLoggedIn, favorites, watchlist, ratings, onToggleFav, onToggleWatch, onRate, onClose }) {
+function RecommendPanel({ contentType, isLoggedIn, favorites, watchlist, ratings, onToggleFav, onToggleWatch, onRate, onWatch, onClose }) {
   const [query, setQuery] = useState('');
+  const [placeholderIdx, setPlaceholderIdx] = useState(0);
+
+  const placeholders = useMemo(() => [
+    'e.g. "The Girl Next Door and American Pie"',
+    'e.g. "dark thriller like Se7en"',
+    'e.g. "comedy romance 2000s"',
+    'e.g. "movies like Interstellar"',
+    'e.g. "horror supernatural Japanese"',
+    'e.g. "heist movies like Ocean\'s Eleven"',
+    'e.g. "sci-fi mind-bending like Inception"',
+    'e.g. "feel-good adventure like Up"',
+    'e.g. "crime drama like Breaking Bad"',
+    'e.g. "animated films like Spider-Verse"',
+  ], []);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setPlaceholderIdx(i => (i + 1) % placeholders.length);
+    }, 3000);
+    return () => clearInterval(interval);
+  }, [placeholders]);
   const [batches, setBatches] = useState([]);        // [{recommendations, reason, based_on, sources}]
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -14,6 +35,9 @@ function RecommendPanel({ contentType, isLoggedIn, favorites, watchlist, ratings
 
   // Collect all imdb_ids from all batches to exclude on "generate more"
   const allExcludeIds = batches.flatMap(b => b.recommendations.map(r => r.imdb_id));
+
+  // IDs the user already saved — hide from results
+  const savedIds = new Set([...favorites, ...watchlist, ...Object.keys(ratings)]);
 
   const handleSearch = async (q, m, isMore = false) => {
     const searchQuery = m === 'taste' ? '' : q;
@@ -91,7 +115,7 @@ function RecommendPanel({ contentType, isLoggedIn, favorites, watchlist, ratings
             <input
               type="text"
               className="recommend-input"
-              placeholder={`e.g. "The Girl Next Door and American Pie" or "comedy romance"...`}
+              placeholder={placeholders[placeholderIdx]}
               value={query}
               onChange={e => setQuery(e.target.value)}
               autoFocus
@@ -129,53 +153,35 @@ function RecommendPanel({ contentType, isLoggedIn, favorites, watchlist, ratings
                     <span key={b.imdb_id} className="reason-tag">{b.title}</span>
                   ))}
                 </div>
-                {firstBatch.sources && firstBatch.sources.length > 0 && (
-                  <div className="recommend-sources">
-                    {firstBatch.sources.map(s => (
-                      <span key={s} className="source-tag">{s}</span>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
             {firstBatch.reason && firstBatch.based_on?.length === 0 && (
               <div className="recommend-reason">
                 <span className="reason-label">{firstBatch.reason}</span>
-                {firstBatch.sources && firstBatch.sources.length > 0 && (
-                  <div className="recommend-sources">
-                    {firstBatch.sources.map(s => (
-                      <span key={s} className="source-tag">{s}</span>
-                    ))}
-                  </div>
-                )}
               </div>
             )}
 
             {/* Render each batch */}
-            {batches.map((batch, idx) => (
+            {batches.map((batch, idx) => {
+              const filtered = batch.recommendations.filter(r => !savedIds.has(r.imdb_id));
+              return (
               <div key={idx} className="recommend-batch">
                 {idx > 0 && (
                   <div className="batch-divider">
                     <span className="batch-label">More suggestions #{idx + 1}</span>
-                    {batch.sources && batch.sources.length > 0 && (
-                      <div className="recommend-sources" style={{display: 'inline-flex', marginLeft: 8}}>
-                        {batch.sources.map(s => (
-                          <span key={s} className="source-tag">{s}</span>
-                        ))}
-                      </div>
-                    )}
                   </div>
                 )}
-                {batch.recommendations.length > 0 ? (
+                {filtered.length > 0 ? (
                   <div className="recommend-grid">
                     <MovieList
-                      movies={batch.recommendations}
+                      movies={filtered}
                       favorites={favorites}
                       watchlist={watchlist}
                       ratings={ratings}
                       onToggleFav={onToggleFav}
                       onToggleWatch={onToggleWatch}
                       onRate={onRate}
+                      onWatch={onWatch}
                       isLoggedIn={isLoggedIn}
                     />
                   </div>
@@ -185,7 +191,8 @@ function RecommendPanel({ contentType, isLoggedIn, favorites, watchlist, ratings
                   </div>
                 )}
               </div>
-            ))}
+              );
+            })}
 
             {/* Generate More button */}
             <div className="recommend-more-wrapper">

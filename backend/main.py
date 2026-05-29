@@ -1,8 +1,16 @@
 import logging
 from contextlib import asynccontextmanager
+import random
 
 import os
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -21,6 +29,7 @@ from database import (
     rate_movie, remove_rating, get_user_ratings,
     get_movies_by_ids,
     get_user_preferences, save_user_preferences, skip_onboarding,
+    get_tmdb_mapping, save_tmdb_mapping,
 )
 
 logging.basicConfig(
@@ -32,6 +41,9 @@ logger = logging.getLogger(__name__)
 JWT_SECRET = os.environ.get("JWT_SECRET", "imdb-tracker-secret-key-change-in-production")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 72
+
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "")
+TMDB_FIND_URL = "https://api.themoviedb.org/3/find/{imdb_id}"
 
 scheduler = AsyncIOScheduler()
 
@@ -86,8 +98,8 @@ app = FastAPI(
 )
 
 CORS_ORIGINS = [
-    "http://localhost:5173", "http://localhost:5174",
-    "http://localhost:3000", "http://127.0.0.1:5173", "http://127.0.0.1:5174",
+    "http://localhost:3000", "http://127.0.0.1:3000",
+    "http://localhost:5173", "http://127.0.0.1:5173",
 ]
 # Add production frontend URL from env var (e.g. https://myapp.vercel.app)
 if os.environ.get("FRONTEND_URL"):
@@ -209,6 +221,50 @@ async def get_stats(
         "min_change": min_change,
         "avg_rating": round(sum(m["rating"] for m in rated_movies) / max(len(rated_movies), 1), 1),
     }
+
+
+# ─── TMDB lookup (for embed player) ──────────────────────────────
+
+@app.get("/api/tmdb-id/{imdb_id}")
+async def get_tmdb_id(imdb_id: str):
+    """Resolve an IMDb ID to its TMDB ID and media type. Cached in SQLite."""
+    if not imdb_id.startswith("tt"):
+        raise HTTPException(status_code=400, detail="Invalid IMDb ID")
+
+    cached = get_tmdb_mapping(imdb_id)
+    if cached:
+        return cached
+
+    if not TMDB_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="TMDB_API_KEY not configured. Watch feature unavailable.",
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                TMDB_FIND_URL.format(imdb_id=imdb_id),
+                params={"api_key": TMDB_API_KEY, "external_source": "imdb_id"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError as e:
+        logger.error(f"TMDB lookup failed for {imdb_id}: {e}")
+        raise HTTPException(status_code=502, detail="TMDB lookup failed")
+
+    if data.get("movie_results"):
+        tmdb_id = data["movie_results"][0]["id"]
+        media_type = "movie"
+    elif data.get("tv_results"):
+        tmdb_id = data["tv_results"][0]["id"]
+        media_type = "tv"
+    else:
+        save_tmdb_mapping(imdb_id, None, None)
+        raise HTTPException(status_code=404, detail="Not found on TMDB")
+
+    save_tmdb_mapping(imdb_id, tmdb_id, media_type)
+    return {"tmdb_id": tmdb_id, "media_type": media_type}
 
 
 # ─── Auth helpers ────────────────────────────────────────────────
@@ -336,7 +392,7 @@ async def get_for_you(
     limit: int = Query(100, ge=1, le=500),
     current_user: dict = Depends(get_current_user),
 ):
-    """Get movies matching user's genre + decade preferences, sorted by rating."""
+    """Get movies matching user's genre + decade preferences (including favorites), sorted by rating."""
     prefs = get_user_preferences(current_user["id"])
     if not prefs or (not prefs.get("genres") and not prefs.get("decades")):
         raise HTTPException(status_code=400, detail="No preferences set. Update your preferences first.")
@@ -348,7 +404,17 @@ async def get_for_you(
     pref_genres = set(prefs.get("genres") or [])
     pref_decades = prefs.get("decades") or []
 
+    # Also incorporate genres from user's favorites
+    fav_ids = get_favorites(current_user["id"])
+    if fav_ids:
+        fav_movies = get_movies_by_ids(fav_ids)
+        for m in fav_movies:
+            if m.get("content_type") == content_type and m.get("genres"):
+                pref_genres.update(m["genres"])
+
     year_ranges = [DECADE_RANGES[d] for d in pref_decades if d in DECADE_RANGES]
+
+    fav_set = set(fav_ids)
 
     def matches_year(year):
         if not year_ranges:
@@ -367,9 +433,13 @@ async def get_for_you(
     matched = [
         m for m in snapshot["movies"]
         if matches_genres(m.get("genres")) and matches_year(m.get("year"))
+        and m.get("imdb_id") not in fav_set
     ]
 
-    matched.sort(key=lambda m: (-(m["rating"] or 0), m["current_rank"]))
+    # Shuffle all matched movies, then stable-sort by rating tier (whole number)
+    # so good movies appear first but order within each tier is always different
+    random.shuffle(matched)
+    matched.sort(key=lambda m: -int(m["rating"] or 0))
 
     return {"movies": matched[:limit], "total_matched": len(matched)}
 

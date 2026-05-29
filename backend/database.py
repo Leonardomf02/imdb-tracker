@@ -118,9 +118,45 @@ def init_db():
     except sqlite3.OperationalError:
         pass
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS tmdb_cache (
+            imdb_id TEXT PRIMARY KEY,
+            tmdb_id INTEGER,
+            media_type TEXT,
+            cached_at TEXT NOT NULL
+        )
+    """)
+
     conn.commit()
     conn.close()
     logger.info("Database initialized")
+
+
+def get_tmdb_mapping(imdb_id: str) -> dict | None:
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT tmdb_id, media_type FROM tmdb_cache WHERE imdb_id = ?",
+        (imdb_id,),
+    ).fetchone()
+    conn.close()
+    if not row or row["tmdb_id"] is None:
+        return None
+    return {"tmdb_id": row["tmdb_id"], "media_type": row["media_type"]}
+
+
+def save_tmdb_mapping(imdb_id: str, tmdb_id: int | None, media_type: str | None):
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """INSERT INTO tmdb_cache (imdb_id, tmdb_id, media_type, cached_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT(imdb_id) DO UPDATE SET
+               tmdb_id = excluded.tmdb_id,
+               media_type = excluded.media_type,
+               cached_at = excluded.cached_at""",
+        (imdb_id, tmdb_id, media_type, now),
+    )
+    conn.commit()
+    conn.close()
 
 
 def save_snapshot(movies: list[dict], content_type: str = "movie") -> int:
@@ -139,8 +175,8 @@ def save_snapshot(movies: list[dict], content_type: str = "movie") -> int:
                 snapshot_id, imdb_id, title, original_title, year, 
                 rating, vote_count, runtime_minutes, poster_url,
                 poster_width, poster_height, genres, certificate,
-                current_rank, position_change, change_direction
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                current_rank, position_change, change_direction, content_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 snapshot_id,
                 movie["imdb_id"],
@@ -158,6 +194,7 @@ def save_snapshot(movies: list[dict], content_type: str = "movie") -> int:
                 movie["current_rank"],
                 movie["position_change"],
                 movie["change_direction"],
+                content_type,
             )
         )
     

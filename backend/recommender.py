@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import urllib.parse
 from collections import defaultdict
@@ -1003,6 +1004,10 @@ def _build_final_list(
         final_score = score_map[iid] * sp * gc * pers
         scored_recs.append((final_score, movie, is_discovery))
 
+    # Add random jitter (±20%) so similarly-scored movies swap positions each time
+    scored_recs = [
+        (s * random.uniform(0.80, 1.20), m, d) for s, m, d in scored_recs
+    ]
     scored_recs.sort(key=lambda x: -x[0])
 
     # Franchise dedup: skip movies whose title is too similar to an already-picked movie
