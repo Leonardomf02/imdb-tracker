@@ -1,0 +1,16 @@
+**/node_modules
+**/dist
+**/venv
+**/.venv
+**/__pycache__
+**/*.db
+**/*.db-wal
+**/*.db-shm
+backend/.env*
+backend/test_*.py
+.git
+tasks
+*.log
+.DS_Store
+**/*.mmdb
+**/*.mmdb.*

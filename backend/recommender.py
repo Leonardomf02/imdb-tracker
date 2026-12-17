@@ -32,7 +32,9 @@ from collections import defaultdict
 
 import httpx
 
-from database import get_connection
+from datetime import date, timedelta
+
+from database import get_connection, get_movies_by_ids, get_tmdb_mapping, save_tmdb_mapping
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,16 @@ TMDB_GENRES = {
 MIN_RATING = 4.5   # Minimum IMDb/TMDb rating to include
 MIN_VOTES = 300    # Minimum votes to apply quality filter
 
+MAX_TASTE_SEEDS = 25       # taste mode samples up to this many seeds across the whole list
+TASTE_DIVERSITY = 0.5      # 0 = pure weight (focused), 1 = pure genre coverage (diverse)
+DISLIKE_THRESHOLD = 3      # ratings <= this count as negative signal
+
+# In-memory cache for moreLikeThis results (cleared on restart). Sampling the
+# whole taste list means many seed lookups; caching makes repeat calls and
+# "Generate More" cheap. Values are copied on read to avoid cross-call mutation.
+_MLT_CACHE: dict[tuple[str, int], tuple] = {}
+_MLT_CACHE_MAX = 4000
+
 # ── IMDb endpoints ───────────────────────────────────────────────
 
 GRAPHQL_URL = "https://caching.graphql.imdb.com/"
@@ -63,6 +75,10 @@ HEADERS = {
                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json",
     "Accept-Language": "en-US,en;q=0.5",
+    # IMDb started rejecting the GraphQL endpoint with 403 unless the request
+    # looks like it came from the site itself.
+    "Origin": "https://www.imdb.com",
+    "Referer": "https://www.imdb.com/",
 }
 
 SUGGEST_URL = "https://v3.sg.media-imdb.com/suggestion/x/{query}.json"
@@ -88,6 +104,8 @@ query MoreLikeThis($id: ID!, $first: Int!) {
           primaryImage { url width height }
           titleGenres { genres { genre { text } } }
           certificate { rating }
+          titleType { id }
+          countriesOfOrigin { countries { id } }
         }
       }
     }
@@ -107,6 +125,35 @@ query TitleDetails($id: ID!) {
     primaryImage { url width height }
     titleGenres { genres { genre { text } } }
     certificate { rating }
+    titleType { id }
+    countriesOfOrigin { countries { id } }
+  }
+}
+"""
+
+FULL_DETAILS_QUERY = """
+query FullDetails($id: ID!) {
+  title(id: $id) {
+    id
+    titleText { text }
+    originalTitleText { text }
+    releaseYear { year }
+    ratingsSummary { aggregateRating voteCount }
+    runtime { seconds }
+    primaryImage { url width height }
+    titleGenres { genres { genre { text } } }
+    certificate { rating }
+    titleType { id text }
+    countriesOfOrigin { countries { id } }
+    plot { plotText { plainText } }
+    meterRanking { currentRank }
+    principalCredits(filter: {categories: ["director", "creator"]}) {
+      category { text }
+      credits { name { id nameText { text } } }
+    }
+    images(first: 18) {
+      edges { node { url width height caption { plainText } } }
+    }
   }
 }
 """
@@ -128,6 +175,13 @@ async def _imdb_suggest(term: str, client: httpx.AsyncClient) -> list[dict]:
         return []
 
 
+def _copy_mlt(cached: tuple) -> tuple:
+    """Return a fresh copy of a cached (seed, recs) tuple so downstream
+    mutation (match_score, pops) never corrupts the cache."""
+    seed, recs = cached
+    return (dict(seed) if seed else None, [dict(r) for r in recs])
+
+
 async def _imdb_more_like_this(
     imdb_id: str, client: httpx.AsyncClient, count: int = 30
 ) -> tuple[dict | None, list[dict]]:
@@ -135,6 +189,9 @@ async def _imdb_more_like_this(
     Fetch moreLikeThisTitles for a given IMDb ID.
     Returns (seed_title_info, list_of_similar_titles).
     """
+    cache_key = (imdb_id, count)
+    if cache_key in _MLT_CACHE:
+        return _copy_mlt(_MLT_CACHE[cache_key])
     try:
         resp = await client.post(
             GRAPHQL_URL,
@@ -157,7 +214,9 @@ async def _imdb_more_like_this(
             if parsed:
                 recs.append(parsed)
 
-        return seed, recs
+        if len(_MLT_CACHE) < _MLT_CACHE_MAX:
+            _MLT_CACHE[cache_key] = (seed, recs)
+        return _copy_mlt((seed, recs))
     except Exception as e:
         logger.warning(f"IMDb moreLikeThis failed for {imdb_id}: {e}")
         return None, []
@@ -190,6 +249,10 @@ def _parse_gql_title(node: dict) -> dict | None:
 
     certificate = (node.get("certificate") or {}).get("rating", "")
 
+    title_type = (node.get("titleType") or {}).get("id", "")
+    countries_obj = (node.get("countriesOfOrigin") or {}).get("countries") or []
+    countries = [c.get("id") for c in countries_obj if c.get("id")]
+
     return {
         "imdb_id": imdb_id,
         "title": title,
@@ -203,6 +266,8 @@ def _parse_gql_title(node: dict) -> dict | None:
         "poster_height": poster_height,
         "genres": genres,
         "certificate": certificate,
+        "title_type": title_type,
+        "countries": countries,
         "current_rank": None,
         "position_change": 0,
         "change_direction": "",
@@ -230,6 +295,69 @@ async def _imdb_title_details(imdb_id: str, client: httpx.AsyncClient) -> dict |
         return None
 
 
+async def get_title_full_details(imdb_id: str) -> dict | None:
+    """Fetch full details for a title (plot + image gallery + popularity rank).
+
+    Used by the title detail modal. Builds on _parse_gql_title and adds the
+    fields that only the detail view needs."""
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            resp = await client.post(
+                GRAPHQL_URL,
+                json={"query": FULL_DETAILS_QUERY, "variables": {"id": imdb_id}},
+                headers=HEADERS,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            title_data = (data.get("data") or {}).get("title") or {}
+        except Exception as e:
+            logger.warning(f"Full details failed for {imdb_id}: {e}")
+            return None
+
+    parsed = _parse_gql_title(title_data) if title_data else None
+    if not parsed:
+        return None
+
+    parsed["plot"] = ((title_data.get("plot") or {}).get("plotText") or {}).get("plainText") or ""
+    parsed["title_type_text"] = (title_data.get("titleType") or {}).get("text", "")
+    parsed["current_rank"] = (title_data.get("meterRanking") or {}).get("currentRank")
+
+    # Directors (movies) / creators (series), for the credit line in the modal.
+    directors, creators = [], []
+    for group in (title_data.get("principalCredits") or []):
+        cat = ((group.get("category") or {}).get("text") or "").lower()
+        names = []
+        for credit in (group.get("credits") or []):
+            name = ((credit.get("name") or {}).get("nameText") or {}).get("text")
+            if name and name not in names:
+                names.append(name)
+        if "director" in cat:
+            directors = names
+        elif "creator" in cat:
+            creators = names
+    parsed["directors"] = directors
+    parsed["creators"] = creators
+
+    images = []
+    poster = parsed.get("poster_url")
+    for edge in ((title_data.get("images") or {}).get("edges") or []):
+        node = edge.get("node") or {}
+        url = node.get("url")
+        if not url or url == poster:
+            continue
+        images.append({
+            "url": url,
+            "width": node.get("width"),
+            "height": node.get("height"),
+            "caption": ((node.get("caption") or {}).get("plainText")) or "",
+        })
+    parsed["images"] = images
+    return parsed
+
+
+MAX_QUERY_PARTS = 5
+
+
 async def _resolve_title_ids(query: str, client: httpx.AsyncClient) -> list[dict]:
     """
     Split a query by connectors (and, e, comma, etc.) and resolve each part
@@ -238,6 +366,9 @@ async def _resolve_title_ids(query: str, client: httpx.AsyncClient) -> list[dict
     parts = re.split(r"\band\b|\be\b|,|/|\+", query, flags=re.IGNORECASE)
     if len(parts) == 1 and len(query.strip()) > 2:
         parts = [query.strip()]
+    # Cada parte é um pedido ao IMDb: sem tecto, "a,b,c,…" com 500 caracteres
+    # fazia centenas de pedidos a partir de um só.
+    parts = parts[:MAX_QUERY_PARTS]
 
     results = []
     seen_ids = set()
@@ -409,6 +540,217 @@ async def _tmdb_similar(tmdb_id: int, client: httpx.AsyncClient) -> list[dict]:
         return []
 
 
+async def _tmdb_resolve(imdb_id: str, client: httpx.AsyncClient) -> tuple[int | None, str | None]:
+    """Resolve an IMDb ID to (tmdb_id, media_type), using the SQLite cache."""
+    cached = get_tmdb_mapping(imdb_id)
+    if cached:
+        return cached["tmdb_id"], cached["media_type"]
+    if not TMDB_API_KEY:
+        return None, None
+    try:
+        r = await client.get(
+            f"{TMDB_BASE}/find/{imdb_id}",
+            params={"api_key": TMDB_API_KEY, "external_source": "imdb_id"},
+        )
+        r.raise_for_status()
+        data = r.json()
+    except Exception:
+        return None, None
+    if data.get("movie_results"):
+        tmdb_id, media_type = data["movie_results"][0]["id"], "movie"
+    elif data.get("tv_results"):
+        tmdb_id, media_type = data["tv_results"][0]["id"], "tv"
+    else:
+        save_tmdb_mapping(imdb_id, None, None)
+        return None, None
+    save_tmdb_mapping(imdb_id, tmdb_id, media_type)
+    return tmdb_id, media_type
+
+
+async def _tmdb_next_season(imdb_id: str, tmdb_id: int, client: httpx.AsyncClient) -> dict | None:
+    """If a TV show has an unaired upcoming episode, return it as an upcoming
+    item (keyed by the show's IMDb ID). This is what surfaces 'Season N is
+    coming' for series the user already follows."""
+    try:
+        r = await client.get(
+            f"{TMDB_BASE}/tv/{tmdb_id}",
+            params={"api_key": TMDB_API_KEY, "language": "en-US"},
+        )
+        r.raise_for_status()
+        d = r.json()
+    except Exception:
+        return None
+
+    nxt = d.get("next_episode_to_air") or {}
+    air = nxt.get("air_date")
+    if not air or air < date.today().isoformat():
+        return None
+
+    season = nxt.get("season_number")
+    name = d.get("name") or ""
+    poster = d.get("poster_path")
+    genres = [g["name"] for g in (d.get("genres") or []) if g.get("name")]
+    return {
+        "imdb_id": imdb_id,
+        "title": f"{name} — Season {season}" if season else name,
+        "original_title": name,
+        "year": int(air[:4]) if air[:4].isdigit() else None,
+        "rating": None,
+        "vote_count": 0,
+        "runtime_minutes": None,
+        "poster_url": f"{TMDB_IMG}{poster}" if poster else None,
+        "poster_width": 500 if poster else None,
+        "poster_height": 750 if poster else None,
+        "genres": genres,
+        "certificate": "",
+        "current_rank": None,
+        "position_change": 0,
+        "change_direction": "",
+        "content_type": "",
+        "release_date": air,
+        "season": season,
+        "from_list": True,
+    }
+
+
+async def get_upcoming_from_likes(user_id: int, content_type: str, limit: int = 20) -> list[dict]:
+    """Upcoming seasons of the series/anime the user follows (favorites,
+    watchlist, or rated >= 6). Returns [] for the movie tab (a 'next season'
+    is a series concept) or when TMDb isn't configured."""
+    if not TMDB_API_KEY or content_type == "movie":
+        return []
+
+    conn = get_connection()
+    fav = [r["imdb_id"] for r in conn.execute(
+        "SELECT imdb_id FROM favorites WHERE user_id = ? ORDER BY added_at DESC", (user_id,))]
+    watch = [r["imdb_id"] for r in conn.execute(
+        "SELECT imdb_id FROM watchlist WHERE user_id = ? ORDER BY added_at DESC", (user_id,))]
+    rated = [r["imdb_id"] for r in conn.execute(
+        "SELECT imdb_id FROM user_ratings WHERE user_id = ? AND score >= 6 ORDER BY rated_at DESC", (user_id,))]
+    conn.close()
+
+    liked = list(dict.fromkeys(fav + watch + rated))
+    if not liked:
+        return []
+
+    meta = {m["imdb_id"]: m for m in get_movies_by_ids(liked)}
+    def ct(iid: str) -> str | None:
+        return (meta.get(iid) or {}).get("content_type")
+
+    # Anime metadata is explicit; series includes titles we don't have metadata for.
+    if content_type == "anime":
+        candidates = [i for i in liked if ct(i) == "anime"]
+    else:
+        candidates = [i for i in liked if ct(i) in ("series", None)]
+    candidates = candidates[:40]
+    if not candidates:
+        return []
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resolved = await asyncio.gather(*[_tmdb_resolve(i, client) for i in candidates])
+        tv = [(iid, tid) for iid, (tid, mt) in zip(candidates, resolved) if mt == "tv" and tid]
+        seasons = await asyncio.gather(*[_tmdb_next_season(iid, tid, client) for iid, tid in tv])
+
+    seen: set[str] = set()
+    out: list[dict] = []
+    for s in seasons:
+        if not s or s["imdb_id"] in seen:
+            continue
+        seen.add(s["imdb_id"])
+        out.append(s)
+    out.sort(key=lambda m: m["release_date"])
+    return out[:limit]
+
+
+# ── Best recent movies that are already watchable online ─────────
+
+async def fetch_best_recent(
+    limit: int = 100,
+    window_days: int = 460,   # ~15 months of "recent"
+    vote_floor: int = 500,    # enough TMDb votes to be a real, recognizable film
+    pages: int = 5,
+) -> list[dict]:
+    """Best recent movies that are ALREADY available to watch online.
+
+    Availability gate: TMDb `with_release_type=4|6` (Digital or TV) plus
+    `release_date.lte=today` — i.e. the movie has a digital/TV release that has
+    already happened. This excludes films still cinema-only (e.g. released two
+    weeks ago) while keeping streaming originals (they get a digital/TV date on
+    day one). `primary_release_date` keeps them genuinely recent (no re-released
+    classics).
+
+    TMDb is used only for the discovery/availability gate; the rating, vote
+    count, genres, poster and countries all come from IMDb (via title details)
+    so this section reads identically to the rest of the app."""
+    if not TMDB_API_KEY:
+        return []
+
+    today = date.today()
+    gte = (today - timedelta(days=window_days)).isoformat()
+    lte = today.isoformat()
+
+    candidates: list[dict] = []
+    seen: set[int] = set()
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for page in range(1, pages + 1):
+            try:
+                r = await client.get(
+                    f"{TMDB_BASE}/discover/movie",
+                    params={
+                        "api_key": TMDB_API_KEY,
+                        "language": "en-US",
+                        "region": "US",
+                        "sort_by": "vote_average.desc",
+                        "primary_release_date.gte": gte,
+                        "primary_release_date.lte": lte,
+                        "release_date.lte": lte,
+                        "with_release_type": "4|6",
+                        "vote_count.gte": vote_floor,
+                        "page": page,
+                    },
+                )
+                r.raise_for_status()
+                results = r.json().get("results", [])
+            except Exception as e:
+                logger.warning(f"TMDb discover (best recent) failed on page {page}: {e}")
+                break
+            for m in results:
+                if m.get("id") and m["id"] not in seen:
+                    seen.add(m["id"])
+                    candidates.append(m)
+            if not results:
+                break
+
+        # Resolve each TMDb id → IMDb id, then pull the IMDb title details so the
+        # rating/votes/genres match imdb.com exactly (both steps parallel).
+        imdb_ids = await asyncio.gather(
+            *[_tmdb_get_imdb_id(m["id"], client) for m in candidates]
+        )
+        pairs = [(m, iid) for m, iid in zip(candidates, imdb_ids) if iid]
+        details = await asyncio.gather(
+            *[_imdb_title_details(iid, client) for _, iid in pairs]
+        )
+
+    movies: list[dict] = []
+    for (disc, iid), det in zip(pairs, details):
+        if not det or not det.get("imdb_id"):
+            continue
+        movie = dict(det)
+        movie["content_type"] = "movie"
+        # Keep TMDb's release date for "recent" ordering/display; year stays IMDb's.
+        movie["release_date"] = disc.get("release_date") or None
+        # Cache the mapping so the Watch player resolves instantly later.
+        save_tmdb_mapping(iid, disc["id"], "movie")
+        movies.append(movie)
+
+    # The pool is curated by rating (best films); display it newest-first so the
+    # release dates read top-to-bottom instead of jumping around. Rating breaks ties.
+    movies.sort(key=lambda m: (m.get("release_date") or "", m.get("rating") or 0), reverse=True)
+
+    logger.info(f"Best recent: {len(movies)} watchable movies from {len(candidates)} candidates")
+    return movies[:limit]
+
+
 async def _tmdb_get_imdb_id(tmdb_id: int, client: httpx.AsyncClient) -> str | None:
     """Get IMDb ID for a TMDb movie via /movie/{id}/external_ids."""
     if not TMDB_API_KEY or not tmdb_id:
@@ -455,6 +797,8 @@ def _parse_tmdb_result(item: dict, source_tag: str = "tmdb") -> dict:
         "poster_height": 750 if poster_url else None,
         "genres": genres,
         "certificate": "",
+        "title_type": "movie",  # TMDb results here come from /movie/ endpoints
+        "countries": [],
         "current_rank": None,
         "position_change": 0,
         "change_direction": "",
@@ -512,6 +856,48 @@ def _normalize_title(title: str) -> str:
 def _title_key(title: str, year: int | None) -> str:
     """Create a matching key from title + year."""
     return f"{_normalize_title(title)}|{year or '?'}"
+
+
+SERIES_TYPES = {"tvSeries", "tvMiniSeries"}
+
+
+def _matches_content_type(movie: dict, content_type: str) -> bool:
+    """Whether a recommendation matches the requested content type.
+
+    IMDb's moreLikeThis (and TMDb fusion) mixes movies, series and anime, so we
+    filter the final pool by type. Anime mirrors the scraper's definition:
+    Japanese-origin animation (any title type, so anime films count too)."""
+    genres = movie.get("genres") or []
+    countries = movie.get("countries") or []
+    title_type = movie.get("title_type") or ""
+
+    if content_type == "anime":
+        return "Animation" in genres and "JP" in countries
+    if content_type == "series":
+        return title_type in SERIES_TYPES
+    # "movie": anything that isn't a series (films, incl. anime films)
+    return title_type not in SERIES_TYPES
+
+
+def _franchise_key(title: str) -> frozenset:
+    """Significant words of a title's base name (before any subtitle separator),
+    used to detect franchise siblings — e.g. 'Jujutsu Kaisen' and
+    'Jujutsu Kaisen: Hidden Inventory' share the key {jujutsu, kaisen}."""
+    _STOP = {'the', 'a', 'an', 'of', 'and', 'in', 'on', 'at', 'to', 'for',
+             'is', 'no', 'wa', 'ga', 'season', 'movie', 'part'}
+    base = re.split(r'[:\-–—]', title, maxsplit=1)[0]
+    return frozenset(
+        w for w in re.findall(r'[a-z0-9]+', base.lower())
+        if w not in _STOP and len(w) > 1
+    )
+
+
+def _same_franchise(key_a: frozenset, key_b: frozenset) -> bool:
+    """True if two franchise keys denote the same franchise (smaller ⊆ larger)."""
+    if not key_a or not key_b:
+        return False
+    smaller, larger = (key_a, key_b) if len(key_a) <= len(key_b) else (key_b, key_a)
+    return smaller <= larger
 
 
 async def _merge_tmdb_into_scores(
@@ -783,6 +1169,7 @@ def _build_user_profile(user_id: int) -> dict:
             "genre_weights": {},
             "avg_year": None,
             "seen_ids": seen_ids,
+            "seen_titles": [],
             "fav_ids": fav_ids,
             "watch_ids": watch_ids,
             "rating_map": rating_map,
@@ -791,7 +1178,7 @@ def _build_user_profile(user_id: int) -> dict:
     # Get genre/year data from our DB for movies the user interacted with
     placeholders = ",".join("?" * len(seen_ids))
     rows = conn.execute(f"""
-        SELECT DISTINCT imdb_id, genres, year FROM movies
+        SELECT DISTINCT imdb_id, title, genres, year FROM movies
         WHERE imdb_id IN ({placeholders})
         ORDER BY id DESC
     """, list(seen_ids)).fetchall()
@@ -799,6 +1186,7 @@ def _build_user_profile(user_id: int) -> dict:
 
     genre_weights: dict[str, float] = defaultdict(float)
     years: list[int] = []
+    seen_titles: list[str] = []
     seen_imdb_for_genres: set[str] = set()
 
     for row in rows:
@@ -806,6 +1194,9 @@ def _build_user_profile(user_id: int) -> dict:
         if iid in seen_imdb_for_genres:
             continue  # Only count each movie once (latest snapshot)
         seen_imdb_for_genres.add(iid)
+
+        if row["title"]:
+            seen_titles.append(row["title"])
 
         # Weight: favorites=3, high ratings=score/3, watchlist=1
         weight = 1.0
@@ -839,6 +1230,7 @@ def _build_user_profile(user_id: int) -> dict:
         "genre_weights": dict(genre_weights),
         "avg_year": avg_year,
         "seen_ids": seen_ids,
+        "seen_titles": seen_titles,
         "fav_ids": fav_ids,
         "watch_ids": watch_ids,
         "rating_map": rating_map,
@@ -884,8 +1276,15 @@ def _score_first_degree(
     score_map: dict[str, float],
     rec_map: dict[str, dict],
     seed_genres: list[str] | None = None,
+    seed_weight: float = 1.0,
 ) -> list[dict]:
-    """Score first-degree moreLikeThis results with genre affinity. Returns all recs for expansion."""
+    """Score first-degree moreLikeThis results with genre affinity. Returns all recs for expansion.
+
+    `seed_weight` scales the contribution so a favourite-derived seed counts
+    more than a watchlist one. Dampened with sqrt so heavy seeds don't dominate.
+    Accumulating across seeds also gives cross-seed consensus: a title suggested
+    by several of your seeds adds up and rises to the top."""
+    w = seed_weight ** 0.5
     all_recs = []
     for rank, r in enumerate(recs):
         pos_score = 1.0 / (1 + rank * 0.1)
@@ -900,7 +1299,7 @@ def _score_first_degree(
         if iid not in score_map:
             score_map[iid] = 0
             rec_map[iid] = r
-        score_map[iid] += (1.0 + pos_score) * genre_factor
+        score_map[iid] += (1.0 + pos_score) * genre_factor * w
         all_recs.append(r)
     return all_recs
 
@@ -937,10 +1336,14 @@ def _build_final_list(
     limit: int,
     seed_genres: list[str] | None = None,
     seed_titles: list[str] | None = None,
+    content_type: str = "movie",
+    seen_titles: list[str] | None = None,
+    hide_countries: set[str] | None = None,
 ) -> list[dict]:
-    """Apply quality filters, genre coherence, sequel penalty, franchise dedup,
-    personalization, and return top results.
-    Reserves ~30% of slots for expansion-only discoveries."""
+    """Apply content-type filter, quality filters, genre coherence, sequel penalty,
+    franchise dedup, personalization, and return top results.
+    Reserves ~30% of slots for expansion-only discoveries.
+    Titles whose origin countries intersect `hide_countries` are dropped outright."""
     _STOP = {'the', 'a', 'an', 'of', 'and', 'in', 'on', 'at', 'to', 'for', 'is'}
 
     def _sig_words(title: str) -> list[str]:
@@ -953,16 +1356,37 @@ def _build_final_list(
         for t in seed_titles:
             seed_title_words.add(t.lower().strip())
 
+    # Franchise keys to exclude: anything from a franchise the user already has
+    # (favorites/ratings/watchlist) or that was used as a query seed. Liking one
+    # Jujutsu Kaisen entry should hide every other Jujutsu Kaisen title.
+    excluded_franchises = [
+        k for k in (_franchise_key(t) for t in (list(seen_titles or []) + list(seed_titles or [])))
+        if k
+    ]
+
     scored_recs = []
     for iid in score_map:
         if iid in exclude_ids:
             continue
         movie = rec_map[iid]
 
+        # Content-type filter: keep only movies/series/anime as requested
+        if not _matches_content_type(movie, content_type):
+            continue
+
+        # Origin-country filter (e.g. hide Bollywood / India)
+        if hide_countries and set(movie.get("countries") or []) & hide_countries:
+            continue
+
         # Skip same-title-as-seed movies (e.g. "The Girl Next Door (2007)")
         title = movie.get("title", "")
         title_lower = title.lower().strip()
         if title_lower in seed_title_words:
+            continue
+
+        # Skip titles from a franchise the user already interacted with
+        cand_franchise = _franchise_key(title)
+        if cand_franchise and any(_same_franchise(cand_franchise, fk) for fk in excluded_franchises):
             continue
 
         is_discovery = movie.get("_expansion_only", False)
@@ -1068,16 +1492,62 @@ def _build_final_list(
         result.append(discovery_pool[disc_idx])
         disc_idx += 1
 
-    # Normalize to percentage
-    max_score = result[0][0] if result else 1
-    for score, rec in result[:limit]:
-        rec["match_score"] = round((score / max_score) * 100)
+    # Match score: rank-based so it decays smoothly (100% → ~62%) instead of
+    # cratering to single digits. The interleaving puts deep "discovery" picks
+    # mid-list; their raw scores are low, but they're still good suggestions, so
+    # a position-based score reads honestly ("how relevant in this ranked list")
+    # rather than showing a scary "3% match".
+    final = result[:limit]
+    n = max(len(final) - 1, 1)
+    for idx, (score, rec) in enumerate(final):
+        rec["match_score"] = round(100 - (idx / n) * 38)
         rec.pop("_source", None)
         rec.pop("tmdb_id", None)
         rec.pop("_expansion_only", None)
         rec.pop("_tmdb_injected", None)
 
-    return [r for _, r in result[:limit]]
+    return [r for _, r in final]
+
+
+# ── Taste seed selection (whole-list, weighted, genre-covering) ──
+
+def _select_taste_seeds(
+    candidate_ids: list[str],
+    weight_fn,
+    genres_fn,
+    max_seeds: int = MAX_TASTE_SEEDS,
+    diversity: float = TASTE_DIVERSITY,
+) -> list[str]:
+    """Pick seeds from the user's WHOLE taste list, greedily balancing each
+    title's weight (favourite > high rating > watchlist) against genre coverage.
+
+    Without coverage, a list dominated by one nicho (e.g. shounen anime) would
+    only ever seed that nicho. The coverage term down-weights genres already
+    represented among picked seeds, so every facet of the user's taste gets a
+    seed. `diversity` in [0,1] blends the two: 0 = pure weight (focused),
+    1 = pure coverage (diverse), 0.5 = balanced."""
+    selected: list[str] = []
+    genre_count: dict[str, int] = defaultdict(int)
+    remaining = list(dict.fromkeys(candidate_ids))  # de-dupe, keep order
+
+    while remaining and len(selected) < max_seeds:
+        def score(iid: str) -> tuple:
+            w = max(weight_fn(iid), 0.1)
+            gs = genres_fn(iid) or []
+            cover = 1.0
+            if gs:
+                rep = sum(genre_count[g] for g in gs) / len(gs)
+                cover = 1.0 / (1.0 + rep)
+            blended = (w ** (1.0 - diversity)) * (cover ** diversity)
+            return (blended, w, iid)  # deterministic tie-break on weight then id
+
+        best = max(remaining, key=score)
+        selected.append(best)
+        remaining.remove(best)
+        for g in (genres_fn(best) or []):
+            genre_count[g] += 1
+
+    return selected
 
 
 # ── Main recommendation function ────────────────────────────────
@@ -1088,11 +1558,13 @@ async def get_recommendations(
     content_type: str = "movie",
     limit: int = 20,
     exclude_ids: list[str] | None = None,
+    hide_countries: list[str] | None = None,
 ) -> dict:
 
     based_on: list[dict] = []
     sources_used: list[str] = []
     already_seen = set(exclude_ids or [])
+    hide_set = {c.strip().upper() for c in (hide_countries or []) if c.strip()}
 
     async with httpx.AsyncClient(timeout=20.0) as client:
 
@@ -1172,6 +1644,9 @@ async def get_recommendations(
                 score_map, rec_map, exclude, profile, limit,
                 seed_genres=seed_genres,
                 seed_titles=seed_titles,
+                content_type=content_type,
+                seen_titles=profile.get("seen_titles", []),
+                hide_countries=hide_set,
             )
 
             reason_titles = ", ".join(b["title"] for b in based_on[:5])
@@ -1197,25 +1672,40 @@ async def get_recommendations(
                     "sources": [],
                 }
 
-            # Build weighted seed list (favourites > high ratings > watchlist)
-            weighted: list[tuple[float, str]] = []
-            for iid in fav_ids:
-                weighted.append((3.0, iid))
-            for iid, score in rating_map.items():
-                if score >= 6:
-                    weighted.append((score / 3.0, iid))
-            for iid in watch_ids:
-                weighted.append((1.0, iid))
-
-            weighted.sort(key=lambda x: -x[0])
+            seen_ids = profile.get("seen_ids", set())
             user_exclude = fav_ids | watch_ids | set(rating_map.keys())
+            disliked_ids = {iid for iid, s in rating_map.items() if s <= DISLIKE_THRESHOLD}
 
-            seed_ids: list[str] = []
-            for _, iid in weighted:
-                if iid not in set(seed_ids):
-                    seed_ids.append(iid)
-                if len(seed_ids) >= 5:
-                    break
+            # Per-title metadata (content_type + genres) for the WHOLE list
+            meta = {m["imdb_id"]: m for m in get_movies_by_ids(list(seen_ids))}
+
+            def _weight_fn(iid: str) -> float:
+                if iid in fav_ids:
+                    return 3.0
+                s = rating_map.get(iid)
+                if s is not None and s >= 6:
+                    return s / 3.0
+                if iid in watch_ids:
+                    return 1.0
+                return 0.6  # rated 4-5: mild positive
+
+            def _genres_fn(iid: str) -> list[str]:
+                g = (meta.get(iid) or {}).get("genres")
+                return g if isinstance(g, list) else []
+
+            # Seed pool: same content type as requested (fall back to the whole
+            # list if the user has nothing of that type), minus disliked titles.
+            pool = [iid for iid in seen_ids if iid not in disliked_ids]
+            typed = [iid for iid in pool
+                     if (meta.get(iid) or {}).get("content_type") == content_type]
+            candidate_ids = typed if typed else pool
+
+            # Sample seeds across the whole list: weighted + genre-covering
+            seed_ids = _select_taste_seeds(candidate_ids, _weight_fn, _genres_fn)
+
+            # Core genres = the user's dominant tastes (for coherence/affinity).
+            gw = profile.get("genre_weights", {})
+            seed_genres = [g for g, w in sorted(gw.items(), key=lambda x: -x[1]) if w >= 0.25][:8]
 
             score_map: dict[str, float] = {}
             rec_map: dict[str, dict] = {}
@@ -1230,8 +1720,7 @@ async def get_recommendations(
             seed_results = await asyncio.gather(*seed_tasks, return_exceptions=True)
 
             first_degree_all: list[dict] = []
-            seed_genres: list[str] = []
-            for result in seed_results:
+            for iid, result in zip(seed_ids, seed_results):
                 if isinstance(result, Exception):
                     continue
                 seed, recs = result
@@ -1243,19 +1732,26 @@ async def get_recommendations(
                         "rating": seed.get("rating"),
                         "genres": seed.get("genres", []),
                     })
-                    for g in seed.get("genres", []):
-                        if g not in seed_genres:
-                            seed_genres.append(g)
+                    if not seed_genres:
+                        for g in seed.get("genres", []):
+                            if g not in seed_genres:
+                                seed_genres.append(g)
                 first_degree_all.extend(
-                    _score_first_degree(recs, score_map, rec_map, seed_genres=seed_genres)
+                    _score_first_degree(
+                        recs, score_map, rec_map,
+                        seed_genres=seed_genres, seed_weight=_weight_fn(iid),
+                    )
                 )
 
-            seed_set = {s["imdb_id"] for s in based_on if "imdb_id" in s}
+            # Show only the heaviest seeds as UI tags (the whole list still drives results)
+            based_on.sort(key=lambda b: -_weight_fn(b["imdb_id"]))
+            based_on = based_on[:8]
+
             seed_titles_taste = [b["title"] for b in based_on]
             expansion = await _expand_seeds(
                 first_degree_all,
                 seed_genres,
-                user_exclude | seed_set,
+                user_exclude,
                 client,
                 top_n=20, count=50, seed_titles=seed_titles_taste,
             )
@@ -1275,6 +1771,9 @@ async def get_recommendations(
                 score_map, rec_map, user_exclude | already_seen, profile, limit,
                 seed_genres=seed_genres,
                 seed_titles=seed_titles,
+                content_type=content_type,
+                seen_titles=profile.get("seen_titles", []),
+                hide_countries=hide_set,
             )
 
             return {

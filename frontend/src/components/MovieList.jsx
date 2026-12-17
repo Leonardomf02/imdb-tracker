@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-function MovieList({ movies, favorites = [], watchlist = [], ratings = {}, onToggleFav, onToggleWatch, onRate, onWatch, isLoggedIn }) {
+function MovieList({ movies, favorites = [], watchlist = [], ratings = {}, onToggleFav, onToggleWatch, onRate, onWatch, onSelect, isLoggedIn }) {
   if (!movies || movies.length === 0) {
     return (
       <div className="loading">
@@ -23,6 +23,7 @@ function MovieList({ movies, favorites = [], watchlist = [], ratings = {}, onTog
           onToggleWatch={onToggleWatch}
           onRate={onRate}
           onWatch={onWatch}
+          onSelect={onSelect}
           isLoggedIn={isLoggedIn}
         />
       ))}
@@ -30,7 +31,7 @@ function MovieList({ movies, favorites = [], watchlist = [], ratings = {}, onTog
   );
 }
 
-function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, onToggleWatch, onRate, onWatch, isLoggedIn }) {
+function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, onToggleWatch, onRate, onWatch, onSelect, isLoggedIn }) {
   const [showRating, setShowRating] = useState(false);
   const change = movie.position_change;
 
@@ -50,13 +51,20 @@ function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, 
     onWatch?.(movie);
   };
 
+  const handleSelect = () => onSelect?.(movie);
+
+  // Séries e anime ganham um atalho para a lista de episódios. Sem ele, o único
+  // caminho era acertar no poster fora do botão de play, que fica mesmo no meio.
+  const isSeries = movie.content_type === 'series' || movie.content_type === 'anime';
+
   return (
     <div className="movie-card">
-      <a
-        href={`https://www.imdb.com/title/${movie.imdb_id}/`}
-        target="_blank"
-        rel="noopener noreferrer"
+      <div
         className="movie-card-poster"
+        role="button"
+        tabIndex={0}
+        onClick={handleSelect}
+        onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleSelect(); } }}
       >
         {posterUrl ? (
           <img src={posterUrl} alt={movie.title} loading="lazy" />
@@ -96,9 +104,10 @@ function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, 
           </div>
         )}
 
-        {/* Rank badge */}
-        {movie.current_rank && (
-          <div className="movie-card-rank">#{movie.current_rank}</div>
+        {/* Rank badge — popularity position within its content type when browsing,
+            otherwise the title's global IMDb rank (favorites, search, recommendations) */}
+        {(movie.type_rank ?? movie.current_rank) && (
+          <div className="movie-card-rank">#{movie.type_rank ?? movie.current_rank}</div>
         )}
 
         {/* Bottom info over image */}
@@ -113,7 +122,7 @@ function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, 
             )}
           </div>
         </div>
-      </a>
+      </div>
 
       {/* Action buttons */}
       <div className="card-actions">
@@ -124,6 +133,19 @@ function MovieCard({ movie, index, isFav, inWatchlist, userRating, onToggleFav, 
             title="Watch now"
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          </button>
+        )}
+        {isSeries && onSelect && (
+          <button
+            className="card-action-btn"
+            onClick={handleSelect}
+            title="Episódios"
+            aria-label={`Episódios de ${movie.title}`}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" />
+              <line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" />
+            </svg>
           </button>
         )}
         <button

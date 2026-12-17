@@ -16,6 +16,7 @@ frontend/dist/
 # Environment
 .env
 .env.*
+!.env.nas.example
 
 # AI notes
 ai-notes-pending.md
@@ -25,3 +26,19 @@ ai-notes-pending.md
 .idea/
 *.swp
 .DS_Store
+
+# YAML da NAS (leva chaves)
+nas-compose.yml
+
+# Tabela TMDB→AniList descarregada em runtime (7 MB, refresca-se sozinha)
+backend/anime-list-full.json
+
+# O repositório é público: nada que diga onde está a NAS, que portas tem abertas
+# ou como se chama a conta de admin (é exactamente o que um atacante procura).
+DEPLOY-NAS.md
+tasks/
+
+# Base de geolocalização de IPs (130 MB, descarregada sozinha)
+*.mmdb
+*.mmdb.gz*
+*.mmdb.part

@@ -5,6 +5,7 @@ function AuthModal({ onClose, onAuth }) {
   const [isLogin, setIsLogin] = useState(true);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [remember, setRemember] = useState(true);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -14,8 +15,8 @@ function AuthModal({ onClose, onAuth }) {
     setLoading(true);
     try {
       const data = isLogin
-        ? await login(username, password)
-        : await register(username, password);
+        ? await login(username, password, remember)
+        : await register(username, password, remember);
       onAuth(data.user);
       onClose();
     } catch (err) {
@@ -45,16 +46,28 @@ function AuthModal({ onClose, onAuth }) {
             autoFocus
             required
             minLength={3}
+            maxLength={30}
+            autoComplete="username"
           />
           <input
             type="password"
-            placeholder="Password"
+            placeholder={isLogin ? 'Password' : 'Password (min. 8 characters)'}
             value={password}
             onChange={e => setPassword(e.target.value)}
             className="auth-input"
             required
-            minLength={4}
+            minLength={isLogin ? 1 : 8}
+            maxLength={72}
+            autoComplete={isLogin ? 'current-password' : 'new-password'}
           />
+          <label className="auth-remember">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={e => setRemember(e.target.checked)}
+            />
+            Manter sessão iniciada
+          </label>
           {error && <div className="auth-error">{error}</div>}
           <button type="submit" className="auth-submit" disabled={loading}>
             {loading ? 'Loading...' : isLogin ? 'Sign In' : 'Sign Up'}

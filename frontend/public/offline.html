@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#09090b" />
+    <title>CineSpot — offline</title>
+    <style>
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: grid;
+        place-items: center;
+        padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
+        background: #09090b;
+        color: #fafafa;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+        text-align: center;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap { max-width: 320px; }
+      img { width: 84px; height: 84px; border-radius: 20px; }
+      h1 { margin: 22px 0 8px; font-size: 1.35rem; font-weight: 700; letter-spacing: -0.03em; }
+      p { margin: 0 0 24px; color: #a1a1aa; font-size: 0.95rem; line-height: 1.5; }
+      button {
+        background: #a855f7;
+        color: #fff;
+        border: 0;
+        border-radius: 11px;
+        padding: 12px 22px;
+        font: inherit;
+        font-size: 1rem;
+        font-weight: 600;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <img src="/icons/icon-192.png" alt="CineSpot" />
+      <h1>Sem ligação</h1>
+      <p>O CineSpot precisa de internet para ir buscar os filmes. Assim que voltares a ter rede, isto arranca sozinho.</p>
+      <button onclick="location.replace('/')">Tentar de novo</button>
+    </div>
+    <script>
+      addEventListener('online', () => location.replace('/'));
+    </script>
+  </body>
+</html>

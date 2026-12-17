@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import './index.css';
-import { fetchMovies, triggerScrape, fetchMe, logout, toggleFavorite, toggleWatchlist, rateMovie, removeRating, getRecommendations, searchIMDb, lookupMoviesByIds, fetchForYou } from './api';
+import { fetchMovies, fetchBestRecent, triggerScrape, fetchMe, logout, toggleFavorite, toggleWatchlist, rateMovie, removeRating, lookupMoviesByIds, getToken, isHideBollywood, setHideBollywood } from './api';
 import MovieList from './components/MovieList';
 import AuthModal from './components/AuthModal';
 import UserMenu from './components/UserMenu';
@@ -8,8 +8,19 @@ import RecommendPanel from './components/RecommendPanel';
 import OnboardingModal from './components/OnboardingModal';
 import PreferencesModal from './components/PreferencesModal';
 import WatchPlayer from './components/WatchPlayer';
+import MovieDetailModal from './components/MovieDetailModal';
+import SearchModal from './components/SearchModal';
+import UpcomingPanel from './components/UpcomingPanel';
+import WatchingPanel from './components/WatchingPanel';
+import Chrome from './components/Chrome';
+import AdminPanel from './components/AdminPanel';
+import Pwa from './components/Pwa';
+import { track, startTracking } from './analytics';
 
+// `best_recent` is a movie-only browse mode backed by a different endpoint;
+// the rest re-sort the popularity snapshot server-side.
 const TABS = [
+  { id: 'best_recent', label: 'Best Recent', movieOnly: true },
   { id: 'biggest_gainers', label: 'Biggest Risers' },
   { id: 'rank', label: 'By Rank' },
   { id: 'rating', label: 'Top Rated' },
@@ -17,6 +28,13 @@ const TABS = [
 ];
 
 const TIERS = [100, 250, 500, 1000];
+
+// Client-side sub-sort for the Best Recent tab (data comes newest-first).
+const BEST_RECENT_SORTS = [
+  { id: 'newest', label: 'Newest' },
+  { id: 'rating', label: 'Top Rated' },
+  { id: 'most_voted', label: 'Most Voted' },
+];
 
 const CONTENT_TYPES = [
   { id: 'movie', label: 'Movies' },
@@ -26,37 +44,27 @@ const CONTENT_TYPES = [
 
 function App() {
   const [movies, setMovies] = useState([]);
-  const [activeTab, setActiveTab] = useState('biggest_gainers');
+  const [activeTab, setActiveTab] = useState('best_recent');
+  const [bestRecentSort, setBestRecentSort] = useState('newest');
   const [activeTier, setActiveTier] = useState(1000);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [search, setSearch] = useState('');
-  const [searchResults, setSearchResults] = useState(null);
-  const [searchLoading, setSearchLoading] = useState(false);
-  const searchTimer = useRef(null);
-  const [searchPlaceholderIdx, setSearchPlaceholderIdx] = useState(0);
+  const [showSearch, setShowSearch] = useState(false);
+  const [selectedGenres, setSelectedGenres] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('selectedGenres') || '[]'); }
+    catch { return []; }
+  });
+  const [hideBollywood, setHideBollywoodState] = useState(isHideBollywood());
 
-  const searchPlaceholders = useMemo(() => [
-    'Search for "Inception"...',
-    'Try "Breaking Bad"...',
-    'Search for "The Dark Knight"...',
-    'Try "Stranger Things"...',
-    'Search for "Interstellar"...',
-    'Try "The Office"...',
-    'Search for "Pulp Fiction"...',
-    'Try "Attack on Titan"...',
-    'Search for "The Godfather"...',
-    'Try "Oppenheimer"...',
-  ], []);
-
+  // Persist genre selection so it survives reload / logout.
   useEffect(() => {
-    const interval = setInterval(() => {
-      setSearchPlaceholderIdx(i => (i + 1) % searchPlaceholders.length);
-    }, 3000);
-    return () => clearInterval(interval);
-  }, [searchPlaceholders]);
-  const [selectedGenres, setSelectedGenres] = useState([]);
+    localStorage.setItem('selectedGenres', JSON.stringify(selectedGenres));
+  }, [selectedGenres]);
+
+  // Uma visita por carregamento da página; daqui para a frente a app vai
+  // registando o que a pessoa faz (ver analytics.js).
+  useEffect(() => { startTracking(); }, []);
 
   // User state
   const [user, setUser] = useState(null);
@@ -70,17 +78,52 @@ function App() {
   const [listLoading, setListLoading] = useState(false);
   const [contentType, setContentType] = useState('movie');
   const [showRecommend, setShowRecommend] = useState(false);
+  const [showUpcoming, setShowUpcoming] = useState(false);
+  const [showWatching, setShowWatching] = useState(false);
+  const [showAdmin, setShowAdmin] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showPreferences, setShowPreferences] = useState(false);
   const [userPreferences, setUserPreferences] = useState(null);
   const [watchingMovie, setWatchingMovie] = useState(null);
+  const [detailMovie, setDetailMovie] = useState(null);
+
+  // Que combinação de tipo/ordenação as pessoas escolhem para navegar.
+  useEffect(() => {
+    track('browse', { content_type: contentType, section: 'discover', meta: { tab: activeTab } });
+  }, [contentType, activeTab]);
 
   const handleWatch = useCallback((movie) => {
     const enrichedMovie = movie.content_type
       ? movie
       : { ...movie, content_type: contentType };
+    track('watch', {
+      imdb_id: movie.imdb_id, title: movie.title,
+      content_type: enrichedMovie.content_type,
+    });
     setWatchingMovie(enrichedMovie);
   }, [contentType]);
+
+  const openDetail = useCallback((movie) => {
+    if (movie) {
+      track('detail', {
+        imdb_id: movie.imdb_id, title: movie.title,
+        content_type: movie.content_type || contentType,
+      });
+    }
+    setDetailMovie(movie);
+  }, [contentType]);
+
+  // Switch the active section, keeping them mutually exclusive.
+  const openSection = useCallback((section) => {
+    setShowRecommend(section === 'recommend');
+    setShowUpcoming(section === 'upcoming');
+    setShowWatching(section === 'watching');
+    setShowAdmin(section === 'admin');
+    setActiveList(['favorites', 'watchlist', 'ratings'].includes(section) ? section : null);
+    track('section', { section });
+  }, []);
+
+  const inSection = showRecommend || showUpcoming || showWatching || showAdmin || activeList;
 
   // Fetch content types for all user's saved IDs
   const refreshContentTypeMap = useCallback((favs, watchIds, ratingIds) => {
@@ -97,11 +140,18 @@ function App() {
       .catch(() => {});
   }, []);
 
-  // Load user on mount if token exists
+  // Load user on mount if token exists.
+  // Erro de auth (401/403) → token inválido, cai a sessão. Erro de rede
+  // (servidor desligado/a arrancar) → mantém o token e tenta de novo, para
+  // não perder a sessão só porque o servidor estava em baixo neste instante.
   useEffect(() => {
-    if (localStorage.getItem('token')) {
+    if (!getToken()) return;
+    let cancelled = false;
+
+    const loadUser = (attempt = 0) => {
       fetchMe()
         .then(data => {
+          if (cancelled) return;
           setUser(data);
           setUserFavorites(data.favorites || []);
           setUserWatchlist(data.watchlist || []);
@@ -109,13 +159,25 @@ function App() {
           setUserPreferences(data.preferences || null);
           refreshContentTypeMap(data.favorites || [], data.watchlist || [], Object.keys(data.ratings || {}));
         })
-        .catch(() => { localStorage.removeItem('token'); });
-    }
+        .catch(err => {
+          if (cancelled) return;
+          if (err.isAuthError) {
+            logout();
+          } else if (attempt < 5) {
+            // Servidor indisponível — backoff e nova tentativa, sem tocar no token.
+            setTimeout(() => loadUser(attempt + 1), Math.min(1000 * 2 ** attempt, 8000));
+          }
+        });
+    };
+
+    loadUser();
+    return () => { cancelled = true; };
   }, [refreshContentTypeMap]);
 
   const handleAuth = (userData) => {
     setUser(userData);
     fetchMe().then(data => {
+      setUser(data);   // a resposta do login não diz se a conta é admin
       setUserFavorites(data.favorites || []);
       setUserWatchlist(data.watchlist || []);
       setUserRatings(data.ratings || {});
@@ -134,18 +196,6 @@ function App() {
       setListMoviesData(null);
       return;
     }
-    if (activeList === 'foryou') {
-      setListLoading(true);
-      fetchForYou(contentType, 100)
-        .then(data => {
-          const savedIds = new Set([...userFavorites, ...userWatchlist, ...Object.keys(userRatings)]);
-          const filtered = (data.movies || []).filter(m => !savedIds.has(m.imdb_id));
-          setListMoviesData(filtered);
-        })
-        .catch(() => setListMoviesData([]))
-        .finally(() => setListLoading(false));
-      return;
-    }
     let ids = [];
     if (activeList === 'favorites') ids = userFavorites;
     else if (activeList === 'watchlist') ids = userWatchlist;
@@ -156,15 +206,10 @@ function App() {
     }
     setListLoading(true);
     lookupMoviesByIds(ids)
-      .then(data => {
-        const all = data.movies || [];
-        // Filter by selected content type
-        const filtered = all.filter(m => m.content_type === contentType);
-        setListMoviesData(filtered);
-      })
+      .then(data => setListMoviesData(data.movies || []))
       .catch(() => setListMoviesData([]))
       .finally(() => setListLoading(false));
-  }, [activeList, user, userFavorites, userWatchlist, userRatings, contentType]);
+  }, [activeList, user, userFavorites, userWatchlist, userRatings]);
 
   const handleLogout = () => {
     logout();
@@ -211,10 +256,13 @@ function App() {
     try {
       setLoading(true);
       setError(null);
-      // Anime/series have far fewer titles in IMDb's top ranks — skip tier filter
-      const effectiveTier = ct === 'anime' ? 5000 : tier;
-      const moviesData = await fetchMovies(sortBy, 5000, ct, effectiveTier);
-      setMovies(moviesData.movies);
+      if (sortBy === 'best_recent') {
+        const data = await fetchBestRecent();
+        setMovies(data.movies || []);
+      } else {
+        const moviesData = await fetchMovies(sortBy, 5000, ct, tier);
+        setMovies(moviesData.movies);
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -224,34 +272,20 @@ function App() {
 
   useEffect(() => {
     loadData(activeTab, contentType, activeTier);
-  }, [activeTab, contentType, activeTier, loadData]);
+  }, [activeTab, contentType, activeTier, hideBollywood, loadData]);
 
-  // Debounced IMDb search
-  const handleSearchChange = (value) => {
-    setSearch(value);
-    if (searchTimer.current) clearTimeout(searchTimer.current);
-    if (!value.trim() || value.trim().length < 2) {
-      setSearchResults(null);
-      setSearchLoading(false);
-      return;
-    }
-    setSearchLoading(true);
-    searchTimer.current = setTimeout(async () => {
-      try {
-        const data = await searchIMDb(value.trim(), 20);
-        setSearchResults(data.results || []);
-      } catch {
-        setSearchResults(null);
-      } finally {
-        setSearchLoading(false);
-      }
-    }, 400);
+  const toggleHideBollywood = () => {
+    const next = !hideBollywood;
+    setHideBollywood(next);       // persist first so refetches read the new value
+    setHideBollywoodState(next);  // triggers a re-fetch of every open section
   };
 
   const handleRefresh = async () => {
     setRefreshing(true);
     try {
-      await triggerScrape(contentType);
+      // Ir buscar dados novos ao IMDb é só para admin; para os outros o botão
+      // recarrega o que o servidor já tem (actualizado de 6 em 6 horas).
+      if (user?.is_admin) await triggerScrape(contentType);
       await loadData(activeTab, contentType, activeTier);
     } catch (err) {
       setError(err.message);
@@ -268,200 +302,123 @@ function App() {
     );
   };
 
+  // A movie matches if it has AT LEAST ONE of the selected genres (OR, not AND).
   const genreFiltered = selectedGenres.length > 0
     ? movies.filter(m =>
-        selectedGenres.every(g => m.genres?.includes(g))
+        selectedGenres.some(g => m.genres?.includes(g))
       )
     : movies;
 
-  // For biggest risers: show ALL movies that went up (position_change > 0)
-  // For other tabs: show all movies in tier
-  const browseMovies = activeTab === 'biggest_gainers'
-    ? genreFiltered.filter(m => m.position_change > 0)
-    : genreFiltered;
+  // Best Recent: apply the client-side sub-sort. Biggest risers: only movers up.
+  // Other tabs come already sorted from the server.
+  let browseMovies;
+  if (activeTab === 'best_recent') {
+    browseMovies = [...genreFiltered];
+    if (bestRecentSort === 'rating') {
+      browseMovies.sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    } else if (bestRecentSort === 'most_voted') {
+      browseMovies.sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0));
+    } else {
+      browseMovies.sort((a, b) => (b.release_date || '').localeCompare(a.release_date || ''));
+    }
+  } else if (activeTab === 'biggest_gainers') {
+    browseMovies = genreFiltered.filter(m => m.position_change > 0);
+  } else {
+    browseMovies = genreFiltered;
+  }
 
-  // Decide which movies to show
-  const listMovies = (activeList && user) ? listMoviesData : null;
+  // Lists (favorites/watchlist/ratings) follow the content type selected at the top
+  let listMovies = (activeList && user) ? listMoviesData : null;
+  if (listMovies) {
+    listMovies = listMovies.filter(m => m.content_type === contentType);
+  }
 
-  const displayMovies = listLoading ? [] : (listMovies || (searchResults !== null ? searchResults : browseMovies));
+  const displayMovies = listLoading ? [] : (listMovies || browseMovies);
 
-  const isSearching = search.trim().length >= 2;
+  // Count saved items of the currently selected content type
+  const countFor = (ids) => ids.filter(id => contentTypeMap[id] === contentType).length;
 
   return (
     <div className="app">
-      <header className="header">
-        <h1 onClick={() => { setActiveList(null); setShowRecommend(false); window.scrollTo({ top: 0, behavior: 'smooth' }); }} style={{ cursor: 'pointer' }}>
-          <span className="highlight">Cine</span>Spot
-        </h1>
-        <div className="type-seg">
-          <div
-            className="type-seg-indicator"
-            style={{ transform: `translateX(${CONTENT_TYPES.findIndex(c => c.id === contentType) * 100}%)` }}
-          />
-          {CONTENT_TYPES.map(ct => (
-            <button
-              key={ct.id}
-              className={`type-seg-btn ${contentType === ct.id ? 'active' : ''}`}
-              onClick={() => { setContentType(ct.id); setSelectedGenres([]); handleSearchChange(''); }}
-            >
-              {ct.label}
-            </button>
-          ))}
-        </div>
-        <div className="header-actions">
-          <button
-            className="refresh-btn"
-            onClick={handleRefresh}
-            disabled={refreshing}
-          >
-            <span className={refreshing ? 'spin' : ''}>↻</span>
-            {refreshing ? 'Refreshing...' : 'Refresh'}
-          </button>
-          {user ? (
-            <UserMenu user={user} onLogout={handleLogout} onShowList={(list) => setActiveList(activeList === list ? null : list)} onShowPreferences={() => setShowPreferences(true)} />
-          ) : (
-            <button className="user-login-btn" onClick={() => setShowAuth(true)} title="Sign In">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            </button>
-          )}
-        </div>
-      </header>
+      <Chrome
+        types={CONTENT_TYPES}
+        contentType={contentType}
+        onType={(id) => {
+          setContentType(id);
+          if (id !== 'movie' && activeTab === 'best_recent') setActiveTab('biggest_gainers');
+        }}
+        tabs={TABS.filter(t => !t.movieOnly || contentType === 'movie')}
+        activeTab={activeTab}
+        onTab={setActiveTab}
+        tiers={TIERS}
+        activeTier={activeTier}
+        onTier={setActiveTier}
+        bestRecentSorts={BEST_RECENT_SORTS}
+        bestRecentSort={bestRecentSort}
+        onBestRecentSort={setBestRecentSort}
+        genres={allGenres}
+        selectedGenres={selectedGenres}
+        onToggleGenre={toggleGenre}
+        onClearGenres={() => setSelectedGenres([])}
+        user={user}
+        counts={{
+          favorites: countFor(userFavorites),
+          watchlist: countFor(userWatchlist),
+          ratings: countFor(Object.keys(userRatings)),
+        }}
+        activeList={activeList}
+        showRecommend={showRecommend}
+        showUpcoming={showUpcoming}
+        showWatching={showWatching}
+        showAdmin={showAdmin}
+        isAdmin={!!user?.is_admin}
+        inSection={!!inSection}
+        onSection={openSection}
+        onHome={() => { openSection('discover'); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+        onSearch={() => setShowSearch(true)}
+        onRefresh={handleRefresh}
+        refreshing={refreshing}
+        hideBollywood={hideBollywood}
+        onToggleBollywood={toggleHideBollywood}
+        onLogin={() => setShowAuth(true)}
+        onLogout={handleLogout}
+        onShowList={(list) => setActiveList(activeList === list ? null : list)}
+        onShowPreferences={() => setShowPreferences(true)}
+      />
 
-      {user && (
-        <nav className="section-nav">
-          <button
-            className={`section-tab ${!activeList && !showRecommend ? 'active' : ''}`}
-            onClick={() => { setActiveList(null); setShowRecommend(false); }}
-          >
-            Discover
-          </button>
-          <button
-            className={`section-tab ${showRecommend ? 'active' : ''}`}
-            onClick={() => { setShowRecommend(!showRecommend); if (!showRecommend) setActiveList(null); }}
-          >
-            Recommendations
-          </button>
-          <button
-            className={`section-tab ${activeList === 'foryou' ? 'active' : ''}`}
-            onClick={() => {
-              setShowRecommend(false);
-              if (!userPreferences || (!userPreferences.genres?.length && !userPreferences.decades?.length)) {
-                setShowPreferences(true);
-              } else {
-                setActiveList(activeList === 'foryou' ? null : 'foryou');
-              }
-            }}
-          >
-            For You
-          </button>
-          <button
-            className={`section-tab ${activeList === 'favorites' ? 'active' : ''}`}
-            onClick={() => { setShowRecommend(false); setActiveList(activeList === 'favorites' ? null : 'favorites'); }}
-          >
-            Favorites
-            {userFavorites.filter(id => contentTypeMap[id] === contentType).length > 0 && <span className="count-dot">{userFavorites.filter(id => contentTypeMap[id] === contentType).length}</span>}
-          </button>
-          <button
-            className={`section-tab ${activeList === 'watchlist' ? 'active' : ''}`}
-            onClick={() => { setShowRecommend(false); setActiveList(activeList === 'watchlist' ? null : 'watchlist'); }}
-          >
-            Watchlist
-            {userWatchlist.filter(id => contentTypeMap[id] === contentType).length > 0 && <span className="count-dot">{userWatchlist.filter(id => contentTypeMap[id] === contentType).length}</span>}
-          </button>
-          <button
-            className={`section-tab ${activeList === 'ratings' ? 'active' : ''}`}
-            onClick={() => { setShowRecommend(false); setActiveList(activeList === 'ratings' ? null : 'ratings'); }}
-          >
-            Ratings
-            {Object.keys(userRatings).filter(id => contentTypeMap[id] === contentType).length > 0 && <span className="count-dot">{Object.keys(userRatings).filter(id => contentTypeMap[id] === contentType).length}</span>}
-          </button>
-        </nav>
-      )}
 
-      {!activeList && !showRecommend && (
-        <>
-          <div className="toolbar">
-            <div className="search-bar">
-              <svg className="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-              <input
-                type="text"
-                className="search-input"
-                placeholder={searchPlaceholders[searchPlaceholderIdx]}
-                value={search}
-                onChange={e => handleSearchChange(e.target.value)}
-              />
-              {search && (
-                <button className="search-clear" onClick={() => handleSearchChange('')}>✕</button>
-              )}
-            </div>
-
-            {!isSearching && (
-              <div className="seg-group">
-                {TABS.map(tab => (
-                  <button
-                    key={tab.id}
-                    className={`seg ${activeTab === tab.id ? 'active' : ''}`}
-                    onClick={() => setActiveTab(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {!isSearching && contentType !== 'anime' && (
-              <div className="seg-group">
-                {TIERS.map(tier => (
-                  <button
-                    key={tier}
-                    className={`seg ${activeTier === tier ? 'active' : ''}`}
-                    onClick={() => setActiveTier(tier)}
-                  >
-                    {tier}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {isSearching && searchLoading && (
-            <div className="search-status">
-              <div className="loading-spinner small" />
-              <span>Searching IMDb...</span>
-            </div>
-          )}
-
-          {isSearching && !searchLoading && searchResults !== null && (
-            <div className="search-status">
-              <span>Found {searchResults.length} result{searchResults.length !== 1 ? 's' : ''} on IMDb</span>
-            </div>
-          )}
-
-          {!isSearching && !loading && allGenres.length > 0 && (
-            <div className="genre-bar">
-              {allGenres.map(genre => (
-                <button
-                  key={genre}
-                  className={`chip ${selectedGenres.includes(genre) ? 'active' : ''}`}
-                  onClick={() => toggleGenre(genre)}
-                >
-                  {genre}
-                </button>
-              ))}
-              {selectedGenres.length > 0 && (
-                <button
-                  className="chip clear"
-                  onClick={() => setSelectedGenres([])}
-                >
-                  ✕
-                </button>
-              )}
-            </div>
-          )}
-        </>
-      )}
-
-      {!showRecommend && (loading || listLoading ? (
+      {showAdmin ? (
+        <AdminPanel />
+      ) : showUpcoming ? (
+        <UpcomingPanel
+          contentType={contentType}
+          isLoggedIn={!!user}
+          hideBollywood={hideBollywood}
+          onSelect={openDetail}
+        />
+      ) : showWatching ? (
+        <WatchingPanel
+          contentType={contentType}
+          onWatch={handleWatch}
+          onSelect={openDetail}
+        />
+      ) : showRecommend ? (
+        <RecommendPanel
+          contentType={contentType}
+          isLoggedIn={!!user}
+          hideBollywood={hideBollywood}
+          favorites={userFavorites}
+          watchlist={userWatchlist}
+          ratings={userRatings}
+          userPreferences={userPreferences}
+          onToggleFav={handleToggleFav}
+          onToggleWatch={handleToggleWatch}
+          onRate={handleRate}
+          onWatch={handleWatch}
+          onSelect={openDetail}
+          onEditPreferences={() => setShowPreferences(true)}
+        />
+      ) : loading || listLoading ? (
         <div className="loading">
           <div className="loading-spinner" />
         </div>
@@ -472,7 +429,11 @@ function App() {
             Try again
           </button>
         </div>
-      ) : !showRecommend ? (
+      ) : activeList && displayMovies.length === 0 ? (
+        <div className="list-empty">
+          No {CONTENT_TYPES.find(c => c.id === contentType)?.label.toLowerCase()} in your {activeList}.
+        </div>
+      ) : (
         <MovieList
           movies={displayMovies}
           favorites={userFavorites}
@@ -482,9 +443,10 @@ function App() {
           onToggleWatch={handleToggleWatch}
           onRate={handleRate}
           onWatch={handleWatch}
+          onSelect={openDetail}
           isLoggedIn={!!user}
         />
-      ) : null)}
+      )}
 
       {showAuth && <AuthModal onClose={() => setShowAuth(false)} onAuth={handleAuth} />}
 
@@ -503,10 +465,9 @@ function App() {
         />
       )}
 
-      {showRecommend && (
-        <RecommendPanel
+      {showSearch && (
+        <SearchModal
           contentType={contentType}
-          isLoggedIn={!!user}
           favorites={userFavorites}
           watchlist={userWatchlist}
           ratings={userRatings}
@@ -514,7 +475,9 @@ function App() {
           onToggleWatch={handleToggleWatch}
           onRate={handleRate}
           onWatch={handleWatch}
-          onClose={() => setShowRecommend(false)}
+          onSelect={openDetail}
+          isLoggedIn={!!user}
+          onClose={() => setShowSearch(false)}
         />
       )}
 
@@ -524,6 +487,24 @@ function App() {
           onClose={() => setWatchingMovie(null)}
         />
       )}
+
+      {detailMovie && (
+        <MovieDetailModal
+          key={detailMovie.imdb_id}
+          movie={detailMovie}
+          isFav={userFavorites.includes(detailMovie.imdb_id)}
+          inWatchlist={userWatchlist.includes(detailMovie.imdb_id)}
+          userRating={userRatings[detailMovie.imdb_id]}
+          onToggleFav={handleToggleFav}
+          onToggleWatch={handleToggleWatch}
+          onRate={handleRate}
+          onWatch={handleWatch}
+          isLoggedIn={!!user}
+          onClose={() => setDetailMovie(null)}
+        />
+      )}
+
+      <Pwa />
     </div>
   );
 }

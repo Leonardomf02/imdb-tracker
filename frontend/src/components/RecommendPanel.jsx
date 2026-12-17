@@ -1,70 +1,43 @@
-import { useState, useEffect, useMemo } from 'react';
-import { getRecommendations } from '../api';
+import { useState, useEffect } from 'react';
+import { getRecommendations, fetchForYou } from '../api';
 import MovieList from './MovieList';
+import CustomSearchModal from './CustomSearchModal';
 
-function RecommendPanel({ contentType, isLoggedIn, favorites, watchlist, ratings, onToggleFav, onToggleWatch, onRate, onWatch, onClose }) {
-  const [query, setQuery] = useState('');
-  const [placeholderIdx, setPlaceholderIdx] = useState(0);
+const MODES = [
+  { id: 'taste', label: 'Based on My Taste' },
+  { id: 'preferences', label: 'Based on My Preferences' },
+];
 
-  const placeholders = useMemo(() => [
-    'e.g. "The Girl Next Door and American Pie"',
-    'e.g. "dark thriller like Se7en"',
-    'e.g. "comedy romance 2000s"',
-    'e.g. "movies like Interstellar"',
-    'e.g. "horror supernatural Japanese"',
-    'e.g. "heist movies like Ocean\'s Eleven"',
-    'e.g. "sci-fi mind-bending like Inception"',
-    'e.g. "feel-good adventure like Up"',
-    'e.g. "crime drama like Breaking Bad"',
-    'e.g. "animated films like Spider-Verse"',
-  ], []);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setPlaceholderIdx(i => (i + 1) % placeholders.length);
-    }, 3000);
-    return () => clearInterval(interval);
-  }, [placeholders]);
-  const [batches, setBatches] = useState([]);        // [{recommendations, reason, based_on, sources}]
+function RecommendPanel({
+  contentType, isLoggedIn, hideBollywood, favorites, watchlist, ratings, userPreferences,
+  onToggleFav, onToggleWatch, onRate, onWatch, onSelect, onEditPreferences,
+}) {
+  const [batches, setBatches] = useState([]);        // taste results
+  const [prefMovies, setPrefMovies] = useState(null); // preference results
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
-  const [mode, setMode] = useState('query');          // 'query' | 'taste'
-  const [lastQuery, setLastQuery] = useState('');
-  const [lastMode, setLastMode] = useState('query');
-
-  // Collect all imdb_ids from all batches to exclude on "generate more"
-  const allExcludeIds = batches.flatMap(b => b.recommendations.map(r => r.imdb_id));
+  const [mode, setMode] = useState('taste');          // 'taste' | 'preferences'
+  const [showSearch, setShowSearch] = useState(false);
 
   // IDs the user already saved — hide from results
   const savedIds = new Set([...favorites, ...watchlist, ...Object.keys(ratings)]);
+  const allExcludeIds = batches.flatMap(b => b.recommendations.map(r => r.imdb_id));
 
-  const handleSearch = async (q, m, isMore = false) => {
-    const searchQuery = m === 'taste' ? '' : q;
-    if (m === 'query' && !searchQuery.trim()) return;
+  const prefMissing = !userPreferences ||
+    (!userPreferences.genres?.length && !userPreferences.decades?.length);
 
-    if (isMore) {
-      setLoadingMore(true);
-    } else {
-      setLoading(true);
-      setBatches([]);
-    }
+  const loadTaste = async (isMore = false) => {
+    if (isMore) setLoadingMore(true);
+    else { setLoading(true); setBatches([]); }
     setError('');
-
     try {
       const excludeIds = isMore ? allExcludeIds : [];
-      const data = await getRecommendations(searchQuery, contentType, 20, excludeIds);
-
-      if (!data.recommendations?.length && data.reason) {
-        setError(data.reason);
-      } else if (isMore) {
-        setBatches(prev => [...prev, data]);
-      } else {
-        setBatches([data]);
-      }
-      setLastQuery(searchQuery);
-      setLastMode(m);
-    } catch (err) {
+      const data = await getRecommendations('', contentType, 20, excludeIds);
+      if (!data.recommendations?.length && data.reason) setError(data.reason);
+      else if (isMore) setBatches(prev => [...prev, data]);
+      else setBatches([data]);
+    } catch {
       setError('Failed to get recommendations');
     } finally {
       setLoading(false);
@@ -72,148 +45,178 @@ function RecommendPanel({ contentType, isLoggedIn, favorites, watchlist, ratings
     }
   };
 
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    handleSearch(query, mode);
+  const loadPreferences = async () => {
+    if (prefMissing) { setPrefMovies([]); return; }
+    setLoading(true);
+    setError('');
+    try {
+      const data = await fetchForYou(contentType, 100);
+      const filtered = (data.movies || []).filter(m => !savedIds.has(m.imdb_id));
+      setPrefMovies(filtered);
+    } catch {
+      setError('Failed to load preference-based recommendations');
+      setPrefMovies([]);
+    } finally {
+      setLoading(false);
+    }
   };
 
-  const handleTasteClick = () => {
-    setMode('taste');
-    handleSearch('', 'taste');
-  };
+  // Auto-load when (re)entering a mode or switching content type.
+  useEffect(() => {
+    if (!isLoggedIn) return;
+    if (mode === 'taste') loadTaste();
+    else if (mode === 'preferences') loadPreferences();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, contentType, isLoggedIn, hideBollywood]);
 
-  const handleGenerateMore = () => {
-    handleSearch(lastQuery, lastMode, true);
-  };
-
-  const contentLabel = contentType === 'movie' ? 'movies' : contentType === 'series' ? 'series' : 'anime';
   const hasBatches = batches.length > 0;
   const firstBatch = hasBatches ? batches[0] : null;
 
+  const listProps = {
+    favorites, watchlist, ratings,
+    onToggleFav, onToggleWatch, onRate, onWatch, onSelect,
+    isLoggedIn,
+  };
+
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="recommend-panel" onClick={e => e.stopPropagation()}>
-        <div className="recommend-header">
-          <div className="recommend-title">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/></svg>
-            <span>Recommendations</span>
-          </div>
-          <button className="modal-close" onClick={onClose}>✕</button>
-        </div>
-
+    <div className="recommend-section">
+      <div className="recommend-toolbar">
         <div className="recommend-modes">
-          <button className={`recommend-mode ${mode === 'query' ? 'active' : ''}`} onClick={() => setMode('query')}>
-            Custom Search
-          </button>
-          <button className={`recommend-mode ${mode === 'taste' ? 'active' : ''}`} onClick={handleTasteClick}>
-            Based on My Taste
-          </button>
-        </div>
-
-        {mode === 'query' && (
-          <form className="recommend-form" onSubmit={handleSubmit}>
-            <input
-              type="text"
-              className="recommend-input"
-              placeholder={placeholders[placeholderIdx]}
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-              autoFocus
-            />
-            <button type="submit" className="recommend-submit" disabled={loading || !query.trim()}>
-              {loading ? 'Finding...' : `Find ${contentLabel}`}
+          {MODES.map(m => (
+            <button
+              key={m.id}
+              className={`recommend-mode ${mode === m.id ? 'active' : ''}`}
+              onClick={() => setMode(m.id)}
+            >
+              {m.label}
             </button>
-          </form>
-        )}
+          ))}
+        </div>
+        <button className="recommend-search-btn" onClick={() => setShowSearch(true)}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          Custom Search
+        </button>
+      </div>
 
-        {mode === 'taste' && !hasBatches && !loading && (
+      {!isLoggedIn && (
+        <div className="recommend-empty">
+          Sign in and add favorites/ratings or set your preferences to get personalized recommendations.
+        </div>
+      )}
+
+      {error && <div className="recommend-error">{error}</div>}
+
+      {loading && (
+        <div className="recommend-loading"><div className="loading-spinner" /></div>
+      )}
+
+      {/* ── PREFERENCES MODE ── */}
+      {mode === 'preferences' && isLoggedIn && !loading && (
+        prefMissing ? (
           <div className="recommend-empty">
-            {isLoggedIn
-              ? 'Analyzing your favorites, watchlist and ratings...'
-              : 'Sign in and add favorites or ratings to get personalized recommendations.'}
+            <p>Set your favourite genres and decades to get preference-based picks.</p>
+            <button className="recommend-submit" onClick={onEditPreferences}>Set preferences</button>
           </div>
-        )}
-
-        {error && <div className="recommend-error">{error}</div>}
-
-        {loading && (
-          <div className="recommend-loading">
-            <div className="loading-spinner" />
-          </div>
-        )}
-
-        {hasBatches && !loading && (
+        ) : prefMovies && prefMovies.length > 0 ? (
           <div className="recommend-results">
-            {/* Header info from first batch */}
-            {firstBatch.based_on && firstBatch.based_on.length > 0 && (
-              <div className="recommend-reason">
-                <span className="reason-label">{firstBatch.reason}</span>
+            <div className="recommend-reason">
+              <span className="reason-label">Based on your preferences</span>
+              {userPreferences.genres?.length > 0 && (
                 <div className="reason-tags">
-                  {firstBatch.based_on.map(b => (
-                    <span key={b.imdb_id} className="reason-tag">{b.title}</span>
-                  ))}
+                  {userPreferences.genres.map(g => <span key={g} className="reason-tag">{g}</span>)}
                 </div>
-              </div>
-            )}
-            {firstBatch.reason && firstBatch.based_on?.length === 0 && (
-              <div className="recommend-reason">
-                <span className="reason-label">{firstBatch.reason}</span>
-              </div>
-            )}
-
-            {/* Render each batch */}
-            {batches.map((batch, idx) => {
-              const filtered = batch.recommendations.filter(r => !savedIds.has(r.imdb_id));
-              return (
-              <div key={idx} className="recommend-batch">
-                {idx > 0 && (
-                  <div className="batch-divider">
-                    <span className="batch-label">More suggestions #{idx + 1}</span>
-                  </div>
-                )}
-                {filtered.length > 0 ? (
-                  <div className="recommend-grid">
-                    <MovieList
-                      movies={filtered}
-                      favorites={favorites}
-                      watchlist={watchlist}
-                      ratings={ratings}
-                      onToggleFav={onToggleFav}
-                      onToggleWatch={onToggleWatch}
-                      onRate={onRate}
-                      onWatch={onWatch}
-                      isLoggedIn={isLoggedIn}
-                    />
-                  </div>
-                ) : (
-                  <div className="recommend-empty">
-                    No more recommendations found.
-                  </div>
-                )}
-              </div>
-              );
-            })}
-
-            {/* Generate More button */}
+              )}
+            </div>
+            <div className="recommend-grid">
+              <MovieList movies={prefMovies} {...listProps} />
+            </div>
             <div className="recommend-more-wrapper">
-              <button
-                className="recommend-more-btn"
-                onClick={handleGenerateMore}
-                disabled={loadingMore}
-              >
-                {loadingMore ? (
-                  <>
-                    <div className="loading-spinner small" />
-                    Generating...
-                  </>
-                ) : (
-                  <>✦ Generate More</>
-                )}
-              </button>
+              <button className="recommend-more-btn" onClick={loadPreferences}>↻ Shuffle</button>
             </div>
           </div>
-        )}
-      </div>
+        ) : prefMovies ? (
+          <div className="recommend-empty">No matches found for your preferences.</div>
+        ) : null
+      )}
+
+      {/* ── TASTE MODE ── */}
+      {mode === 'taste' && isLoggedIn && (
+        <>
+          {!hasBatches && !loading && !error && (
+            <div className="recommend-empty">Analyzing your favorites, watchlist and ratings...</div>
+          )}
+
+          {hasBatches && !loading && (
+            <div className="recommend-results">
+              {firstBatch.based_on && firstBatch.based_on.length > 0 && (
+                <div className="recommend-reason">
+                  <span className="reason-label">{firstBatch.reason}</span>
+                  <div className="reason-tags">
+                    {firstBatch.based_on.map(b => (
+                      <span key={b.imdb_id} className="reason-tag">{b.title}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {firstBatch.reason && firstBatch.based_on?.length === 0 && (
+                <div className="recommend-reason">
+                  <span className="reason-label">{firstBatch.reason}</span>
+                </div>
+              )}
+
+              {batches.map((batch, idx) => {
+                const filtered = batch.recommendations.filter(r => !savedIds.has(r.imdb_id));
+                return (
+                  <div key={idx} className="recommend-batch">
+                    {idx > 0 && (
+                      <div className="batch-divider">
+                        <span className="batch-label">More suggestions #{idx + 1}</span>
+                      </div>
+                    )}
+                    {filtered.length > 0 ? (
+                      <div className="recommend-grid">
+                        <MovieList movies={filtered} {...listProps} />
+                      </div>
+                    ) : (
+                      <div className="recommend-empty">No more recommendations found.</div>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="recommend-more-wrapper">
+                <button
+                  className="recommend-more-btn"
+                  onClick={() => loadTaste(true)}
+                  disabled={loadingMore}
+                >
+                  {loadingMore ? (
+                    <><div className="loading-spinner small" />Generating...</>
+                  ) : (
+                    <>✦ Generate More</>
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {showSearch && (
+        <CustomSearchModal
+          contentType={contentType}
+          isLoggedIn={isLoggedIn}
+          favorites={favorites}
+          watchlist={watchlist}
+          ratings={ratings}
+          onToggleFav={onToggleFav}
+          onToggleWatch={onToggleWatch}
+          onRate={onRate}
+          onWatch={onWatch}
+          onSelect={onSelect}
+          onClose={() => setShowSearch(false)}
+        />
+      )}
     </div>
   );
 }
